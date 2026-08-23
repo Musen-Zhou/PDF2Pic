@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: "pip"
+      - name: Install dependencies
+        run: python -m pip install -r requirements-build.txt
+      - name: Run tests
+        run: python -m unittest discover -v
+      - name: Scan source for forbidden dependencies
+        run: python scripts/check_forbidden_dependencies.py --source
+      - name: Build Windows onedir
+        run: python -m PyInstaller --noconfirm --clean PDF2Pic.spec
+      - name: Stage release documents
+        shell: pwsh
+        run: Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs\简明使用说明.md -Destination dist\PDF2Pic
+      - name: Write dependency manifest
+        run: python scripts/write_dependency_manifest.py dist/PDF2Pic/DEPENDENCIES.txt
+      - name: Scan distribution for forbidden dependencies
+        run: python scripts/check_forbidden_dependencies.py --dist dist/PDF2Pic
+      - name: Check distribution contents
+        run: python scripts/check_release.py dist/PDF2Pic
+      - name: Run packaged self-test
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath .\dist\PDF2Pic\PDF2Pic.exe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if ($process.ExitCode -ne 0) { throw "Packaged self-test failed." }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDF2Pic-windows-x64
+          path: dist/PDF2Pic
+          if-no-files-found: error

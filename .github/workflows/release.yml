@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+          cache: "pip"
+      - run: python -m pip install -r requirements-build.txt
+      - run: python -m unittest discover -v
+      - run: python scripts/check_forbidden_dependencies.py --source
+      - run: python -m PyInstaller --noconfirm --clean PDF2Pic.spec
+      - name: Stage release documents
+        shell: pwsh
+        run: Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs\简明使用说明.md -Destination dist\PDF2Pic
+      - run: python scripts/write_dependency_manifest.py dist/PDF2Pic/DEPENDENCIES.txt
+      - run: python scripts/check_forbidden_dependencies.py --dist dist/PDF2Pic
+      - name: Enforce final release metadata and licenses
+        run: python scripts/check_release.py dist/PDF2Pic --final --expected-version "${{ github.ref_name }}"
+      - name: Run packaged self-test
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath .\dist\PDF2Pic\PDF2Pic.exe -ArgumentList "--self-test" -Wait -PassThru -NoNewWindow
+          if ($process.ExitCode -ne 0) { throw "Packaged self-test failed." }
+      - name: Create ZIP and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          $zip = "release/PDF2Pic-${{ github.ref_name }}-windows-x64.zip"
+          Compress-Archive -Path dist/PDF2Pic -DestinationPath $zip
+          $name = Split-Path $zip -Leaf
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content "$zip.sha256" -Encoding ascii
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" release/* `
+            --title "PDF2Pic ${{ github.ref_name }}" `
+            --generate-notes `
+            --verify-tag
