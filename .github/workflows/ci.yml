@@ -31,7 +31,9 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean PDF2Pic.spec
       - name: Stage release documents
         shell: pwsh
-        run: Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs\简明使用说明.md -Destination dist\PDF2Pic
+        run: |
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs\简明使用说明.md -Destination dist\PDF2Pic
+          Copy-Item docs -Destination dist\PDF2Pic\docs -Recurse
       - name: Write dependency manifest
         run: python scripts/write_dependency_manifest.py dist/PDF2Pic/DEPENDENCIES.txt
       - name: Scan distribution for forbidden dependencies

@@ -26,11 +26,18 @@ jobs:
       - run: python -m PyInstaller --noconfirm --clean PDF2Pic.spec
       - name: Stage release documents
         shell: pwsh
-        run: Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs\简明使用说明.md -Destination dist\PDF2Pic
+        run: |
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, README.md, docs\简明使用说明.md -Destination dist\PDF2Pic
+          Copy-Item docs -Destination dist\PDF2Pic\docs -Recurse
       - run: python scripts/write_dependency_manifest.py dist/PDF2Pic/DEPENDENCIES.txt
       - run: python scripts/check_forbidden_dependencies.py --dist dist/PDF2Pic
       - name: Enforce final release metadata and licenses
-        run: python scripts/check_release.py dist/PDF2Pic --final --expected-version "${{ github.ref_name }}"
+        shell: pwsh
+        run: |
+          python scripts/check_release.py dist/PDF2Pic --final --expected-version "$env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (Get-Item -LiteralPath dist/PDF2Pic/PDF2Pic.exe).VersionInfo.ProductVersion
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Windows file version does not match tag." }
       - name: Run packaged self-test
         shell: pwsh
         run: |
@@ -40,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release -Force | Out-Null
-          $zip = "release/PDF2Pic-${{ github.ref_name }}-windows-x64.zip"
+          $zip = "release/PDF2Pic-$env:GITHUB_REF_NAME-windows-x64.zip"
           Compress-Archive -Path dist/PDF2Pic -DestinationPath $zip
           $name = Split-Path $zip -Leaf
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -50,7 +57,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" release/* `
-            --title "PDF2Pic ${{ github.ref_name }}" `
-            --generate-notes `
-            --verify-tag
+          $tag = $env:GITHUB_REF_NAME
+          $zip = "release/PDF2Pic-$tag-windows-x64.zip"
+          $notes = "docs/releases/$tag.md"
+          $notesArgs = @("--generate-notes")
+          if (Test-Path -LiteralPath $notes -PathType Leaf) {
+            $notesArgs = @("--notes-file", $notes)
+          }
+          gh release create $tag $zip "$zip.sha256" --title "PDF2Pic $tag" --verify-tag @notesArgs

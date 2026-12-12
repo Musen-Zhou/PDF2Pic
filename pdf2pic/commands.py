@@ -64,13 +64,29 @@ def self_test() -> tuple[bool, str]:
             page.close()
             document.close()
 
+        # Exercise the actual spawn path as well as the in-process renderer.
+        # A frozen Windows executable needs its own multiprocessing bootstrap.
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from PIL import Image
+        from .core import RenderOptions, render_pdf
+
+        with TemporaryDirectory(prefix="pdf2pic-check-") as folder:
+            source = Path(folder) / "sample.pdf"
+            source.write_bytes(sample)
+            result = render_pdf(source, source, source.parent, RenderOptions(dpi=72, tiled=True))
+            with Image.open(result.output_dir / "sample_page_0001.png") as tiled:
+                if tiled.size != (72, 72):
+                    raise RuntimeError(f"分块渲染尺寸异常：{tiled.size}")
+                tiled.verify()
+
         root = TkinterDnD.Tk()
         root.withdraw()
         try:
             root.tk.call("package", "require", "tkdnd")
         finally:
             root.destroy()
-        return True, "PDFium 渲染、Pillow、Tk 和拖拽组件自检正常"
+        return True, "PDFium 渲染、分块子进程、Pillow、Tk 和拖拽组件自检正常"
     except Exception as exc:
         return False, f"自检失败：{exc}"
 

@@ -24,7 +24,7 @@ class AppMetadata:
 
 APP_METADATA = AppMetadata(
     app_name="PDF2Pic",
-    version="0.1.0",
+    version="0.2.0",
     author_name="天边的那只绵羊",
     author_url="https://space.bilibili.com/8405553",
     github_profile_url="https://github.com/Musen-Zhou",

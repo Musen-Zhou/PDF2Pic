@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .core import NAMING_LABELS, RenderOptions
 
 SETTINGS_SCHEMA_VERSION = 1
 
@@ -45,6 +47,10 @@ class AppSettings:
     media_other: bool = False
     media_overwrite: bool = False
     advanced_visible: bool = False
+    naming: str = "default"
+    profile: str = ""
+    tiled: bool = False
+    contact_sheet: bool = False
 
 
 def _settings_are_valid(settings: AppSettings) -> bool:
@@ -57,6 +63,8 @@ def _settings_are_valid(settings: AppSettings) -> bool:
         "media_other",
         "media_overwrite",
         "advanced_visible",
+        "tiled",
+        "contact_sheet",
     )
     return (
         settings.preset in {"custom", "web", "4k", "print", "high_print"}
@@ -64,7 +72,10 @@ def _settings_are_valid(settings: AppSettings) -> bool:
         and type(settings.dpi) is int
         and 72 <= settings.dpi <= 600
         and type(settings.target_pixels) is int
-        and 100 <= settings.target_pixels <= 30000
+        and 100 <= settings.target_pixels <= (120000 if settings.tiled else 30000)
+        and settings.naming in NAMING_LABELS
+        and isinstance(settings.profile, str)
+        and (not settings.tiled or settings.output_format == "png")
         and settings.output_format in {"png", "jpeg"}
         and type(settings.jpeg_quality) is int
         and 1 <= settings.jpeg_quality <= 100
@@ -93,11 +104,69 @@ def load_settings(path: Path | None = None) -> AppSettings:
 
 
 def save_settings(settings: AppSettings, path: Path | None = None) -> None:
-    target = path or settings_path()
+    _save_json(path or settings_path(), asdict(settings))
+
+
+def _save_json(target: Path, data) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps(asdict(settings), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    temporary.replace(target)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class ImageProfile:
+    """An allowlist of shareable image settings. No paths, pages or overwrite policy."""
+
+    sizing_mode: str
+    dpi: int
+    target_pixels: int
+    output_format: str
+    jpeg_quality: int
+    naming: str
+    tiled: bool
+
+    def __post_init__(self):
+        if not all(type(v) is int for v in (self.dpi, self.target_pixels, self.jpeg_quality)) or type(self.tiled) is not bool:
+            raise ValueError("方案中的数字或开关无效")
+        RenderOptions(**asdict(self))
+
+    @classmethod
+    def from_options(cls, options):
+        return cls(**{key: getattr(options, key) for key in cls.__dataclass_fields__})
+
+
+def validate_profile_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 24 or not name.isprintable():
+        raise ValueError("方案名称需包含 1 至 24 个可见字符")
+    return name.strip()
+
+
+def load_profiles(path: Path | None = None) -> dict[str, ImageProfile]:
+    target = path or app_data_dir() / "profiles.json"
+    try:
+        entries = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    profiles = {}
+    if isinstance(entries, dict):
+        for name, values in entries.items():
+            try:
+                profiles[validate_profile_name(name)] = ImageProfile(**values)
+            except (TypeError, ValueError):
+                continue
+    return profiles
+
+
+def save_profiles(profiles: dict[str, ImageProfile], path: Path | None = None) -> None:
+    data = {}
+    for name, profile in profiles.items():
+        key = validate_profile_name(name)
+        if key in data or type(profile) is not ImageProfile:
+            raise ValueError("方案名称重复或参数无效")
+        data[key] = asdict(profile)
+    _save_json(path or app_data_dir() / "profiles.json", data)

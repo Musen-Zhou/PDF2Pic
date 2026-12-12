@@ -4,6 +4,29 @@ import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
+from PyInstaller.utils.win32 import versioninfo as vi
+from pdf2pic.artwork import logo
+from pdf2pic.metadata import APP_METADATA
+
+# Windows Explorer, --version and the About dialog use the same release number.
+version = APP_METADATA.version
+version_parts = (*map(int, version.split(".")), 0)
+windows_version = vi.VSVersionInfo(
+    ffi=vi.FixedFileInfo(filevers=version_parts, prodvers=version_parts),
+    kids=[
+        vi.StringFileInfo([vi.StringTable("080404B0", [
+            vi.StringStruct("ProductName", APP_METADATA.app_name),
+            vi.StringStruct("FileDescription", "PDF2Pic 文档图片工具"),
+            vi.StringStruct("OriginalFilename", "PDF2Pic.exe"),
+            vi.StringStruct("FileVersion", version),
+            vi.StringStruct("ProductVersion", version),
+        ])]),
+        vi.VarFileInfo([vi.VarStruct("Translation", [0x0804, 1200])]),
+    ],
+)
+
+app_icon = Path(workpath) / "PDF2Pic.ico"
+logo(256).save(app_icon, format="ICO")
 
 hiddenimports = ["pythoncom", "pywintypes", "win32com.client"]
 binaries = []
@@ -39,6 +62,8 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="PDF2Pic",
+    icon=str(app_icon),
+    version=windows_version,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

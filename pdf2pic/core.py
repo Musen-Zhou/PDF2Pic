@@ -2,22 +2,29 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import math
 import os
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable, Literal
+from typing import Callable, Iterable, Iterator, Literal
+from urllib.parse import unquote
 from xml.etree import ElementTree
 
 
 SUPPORTED_DOCUMENTS = {".pdf", ".doc", ".docx", ".ppt", ".pptx"}
+# PDFium, Pillow and the resampler may each hold a full-size page in memory.
+MAX_PAGE_PIXELS = 120_000_000
+MAX_PAGE_EDGE = 65_500
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".svg", ".emf", ".wmf", ".webp"}
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".wma", ".ogg", ".flac"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".wmv", ".m4v", ".mpeg", ".mpg", ".webm"}
@@ -39,6 +46,7 @@ OutputConflictPolicy = Literal["new", "skip", "overwrite"]
 PresetName = Literal["custom", "web", "4k", "print", "high_print"]
 MediaType = Literal["image", "audio", "video", "other"]
 ProgressCallback = Callable[[str, int, int], None]
+OutputCheck = Callable[[], Path]
 
 
 class ConversionError(RuntimeError):
@@ -51,6 +59,15 @@ class CancelledError(ConversionError):
 
 class SkippedError(ConversionError):
     """Raised when an existing result is skipped by policy."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        super().__init__(f"输出目录已存在，已跳过：{directory}")
+
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError("任务已取消")
 
 
 @dataclass(frozen=True)
@@ -66,14 +83,26 @@ class PageSelection:
         if self.mode == "odd":
             return list(range(0, total_pages, 2))
         if self.mode == "even":
+            if total_pages == 1:
+                raise ConversionError("文档只有 1 页，没有偶数页。请选择全部页面或奇数页。")
             return list(range(1, total_pages, 2))
         if self.mode != "custom":
             raise ValueError("未知的页面选择方式")
 
+        selected: set[int] = set()
+        for start, end in self.ranges():
+            if end > total_pages:
+                token = str(start) if start == end else f"{start}-{end}"
+                raise ValueError(f"页码范围 {token} 超出文档的 1-{total_pages} 页")
+            selected.update(range(start - 1, end))
+        return sorted(selected)
+
+    def ranges(self) -> list[tuple[int, int]]:
+        """Parse a custom selection without expanding ranges or opening Office."""
         expression = self.expression.strip().replace("，", ",")
         if not expression:
             raise ValueError("请输入页码范围，例如 1-5,8,10-12")
-        selected: set[int] = set()
+        intervals = []
         for token in expression.split(","):
             token = token.strip()
             if not token:
@@ -87,10 +116,10 @@ class PageSelection:
                 start, end = map(int, match.groups())
                 if end < start:
                     raise ValueError(f"页码范围顺序错误：{token}")
-            if start < 1 or end > total_pages:
-                raise ValueError(f"页码范围 {token} 超出文档的 1-{total_pages} 页")
-            selected.update(range(start - 1, end))
-        return sorted(selected)
+            if start < 1:
+                raise ValueError("页码从 1 开始")
+            intervals.append((start, end))
+        return intervals
 
 
 @dataclass(frozen=True)
@@ -113,6 +142,14 @@ RENDER_PRESETS: dict[PresetName, RenderPreset] = {
 }
 
 
+NAMING_LABELS = {
+    "default": "文件名_page_0001",
+    "compact": "文件名_0001",
+    "leading": "0001_文件名",
+    "number": "0001",
+}
+
+
 @dataclass(frozen=True)
 class RenderOptions:
     dpi: int = 300
@@ -123,6 +160,8 @@ class RenderOptions:
     page_selection: PageSelection = field(default_factory=PageSelection)
     conflict_policy: OutputConflictPolicy = "new"
     preset: PresetName = "custom"
+    naming: str = "default"
+    tiled: bool = False
 
     def __post_init__(self) -> None:
         if not 72 <= self.dpi <= 600:
@@ -133,12 +172,30 @@ class RenderOptions:
             raise ValueError("JPEG 质量必须在 1 到 100 之间")
         if self.sizing_mode not in {"dpi", "width", "height"}:
             raise ValueError("尺寸模式只支持 DPI、指定宽度或指定高度")
-        if not 100 <= self.target_pixels <= 30000:
-            raise ValueError("目标边长必须在 100 到 30000 像素之间")
+        maximum = 120_000 if self.tiled else 30_000
+        if not 100 <= self.target_pixels <= maximum:
+            raise ValueError(f"目标边长必须在 100 到 {maximum} 像素之间")
         if self.conflict_policy not in {"new", "skip", "overwrite"}:
             raise ValueError("未知的输出冲突策略")
         if self.preset not in RENDER_PRESETS:
             raise ValueError("未知的图片预设")
+        if self.naming not in NAMING_LABELS:
+            raise ValueError("未知的图片命名方式")
+        if self.tiled and self.output_format != "png":
+            raise ValueError("分块渲染仅支持 PNG 格式")
+
+
+def page_filename(source: Path, page_index: int, page_count: int, options: RenderOptions) -> str:
+    """Use original, one-based page numbers in both the plan and the export."""
+    number = str(page_index + 1).zfill(max(4, len(str(page_count))))
+    stem = sanitize_windows_component(source.stem, max_length=80)
+    base = {
+        "default": f"{stem}_page_{number}",
+        "compact": f"{stem}_{number}",
+        "leading": f"{number}_{stem}",
+        "number": number,
+    }[options.naming]
+    return base + (".jpg" if options.output_format == "jpeg" else ".png")
 
 
 @dataclass(frozen=True)
@@ -148,6 +205,7 @@ class ConversionResult:
     page_count: int
     backend: str
     source_page_count: int
+    reused_pages: int = 0
 
 
 @dataclass(frozen=True)
@@ -202,15 +260,16 @@ class MediaExtractionResult:
         yield self.count
 
 
-def discover_documents(folder: Path, recursive: bool = False) -> list[Path]:
+def discover_documents(
+    folder: Path, recursive: bool = False, cancel_event: threading.Event | None = None,
+) -> list[Path]:
     iterator: Iterable[Path] = folder.rglob("*") if recursive else folder.iterdir()
-    return sorted(
-        path
-        for path in iterator
-        if path.is_file()
-        and path.suffix.lower() in SUPPORTED_DOCUMENTS
-        and not path.name.startswith("~$")
-    )
+    files = []
+    for path in iterator:
+        _check_cancelled(cancel_event)
+        if path.suffix.lower() in SUPPORTED_DOCUMENTS and not path.name.startswith("~$") and path.is_file():
+            files.append(path)
+    return sorted(files)
 
 
 def sanitize_windows_component(
@@ -273,35 +332,81 @@ def safe_output_stem(root: Path, source: Path) -> str:
     )
 
 
-def unique_output_dir(root: Path, source: Path) -> Path:
-    """Keep files with the same stem but different extensions separate."""
-    component_limit = _output_component_limit(root)
-    safe_stem = safe_output_stem(root, source)
-    base = root / safe_stem
-    if not base.exists():
-        return base
-    marker = base / ".pdf2pic-source"
+def _is_link(info: os.stat_result) -> bool:
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1)
+    )
+
+
+def _output_signature(directory: Path) -> str:
+    """Fingerprint the file list and metadata without re-reading large videos."""
+    digest = hashlib.sha256()
+    folders = [directory]
+    for folder in folders:
+        for path in sorted(folder.iterdir()):
+            if path == directory / ".pdf2pic-source":
+                continue
+            info = path.lstat()
+            if _is_link(info):
+                raise ValueError("输出目录中存在链接")
+            if stat.S_ISREG(info.st_mode):
+                entry = f"file:{info.st_size}:{info.st_mtime_ns}"
+            elif stat.S_ISDIR(info.st_mode) and folder == directory:
+                # Media categories are the only subdirectories we generate.
+                entry = "dir"
+                folders.append(path)
+            else:
+                raise ValueError("输出目录中存在其他内容")
+            digest.update(f"{entry}:{path.relative_to(directory).as_posix()}\0".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def _owns_output(directory: Path, source: Path, *, unchanged: bool = False) -> bool:
+    """Legacy source-only markers still allow skipping, but not replacing."""
+    marker = directory / ".pdf2pic-source"
     try:
-        if marker.read_text(encoding="utf-8") == str(source.resolve()):
-            return base
-    except OSError:
-        pass
-    extension_label = sanitize_windows_component(
-        source.suffix.lower().lstrip("."),
-        fallback="file",
-        max_length=16,
-    )
-    candidate_name = sanitize_windows_component(
-        f"{safe_stem}_{extension_label}",
-        max_length=component_limit,
-    )
-    candidate = root / candidate_name
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or _is_link(info):
+            return False
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or _is_link(info) or info.st_size > 131_072:
+            return False
+        origin, _, signature = marker.read_text(encoding="utf-8").partition("\n")
+        if Path(origin) != source.resolve():
+            return False
+        return not unchanged or (len(signature) == 64 and signature == _output_signature(directory))
+    except (OSError, ValueError):
+        return False
+
+
+def unique_output_dir(
+    root: Path,
+    source: Path,
+    *,
+    media: bool = False,
+    policy: OutputConflictPolicy = "skip",
+    reserved: set[Path] | None = None,
+) -> Path:
+    """Reuse this source's result even when an earlier name was unavailable."""
+    if media:
+        stem = sanitize_windows_component(source.stem, max_length=_output_component_limit(root, reserve=64))
+        base = root / f"{stem}_原始媒体"
+    else:
+        stem = safe_output_stem(root, source)
+        base = root / stem
+        if (reserved and base in reserved) or (os.path.lexists(base) and not _owns_output(base, source)):
+            extension = source.suffix.lower().lstrip(".") or "file"
+            base = root / sanitize_windows_component(f"{stem}_{extension}", max_length=_output_component_limit(root))
+    candidate = base
     index = 2
-    while candidate.exists():
-        candidate = root / sanitize_windows_component(
-            f"{safe_stem}_{extension_label}_{index}",
-            max_length=component_limit,
-        )
+    while (reserved and candidate in reserved) or os.path.lexists(candidate):
+        if (not reserved or candidate not in reserved) and policy != "new" and _owns_output(
+            candidate, source, unchanged=policy == "overwrite"
+        ):
+            return candidate
+        candidate = base.with_name(f"{base.name}_{index}")
         index += 1
     return candidate
 
@@ -326,23 +431,54 @@ def validate_output_location(root: Path) -> Path:
     return target
 
 
-def _prepare_output_dir(root: Path, source: Path, policy: OutputConflictPolicy) -> Path:
+@contextmanager
+def staged_output(
+    root: Path,
+    source: Path,
+    policy: OutputConflictPolicy,
+    *,
+    media: bool = False,
+    check_output: OutputCheck | None = None,
+) -> Iterator[tuple[Path, Path]]:
+    """Build a complete result beside its destination before replacing anything."""
+    planned = check_output() if check_output else None
     root = validate_output_location(root)
-    output_dir = unique_output_dir(root, source)
-    if output_dir.exists():
-        if policy == "skip":
-            raise SkippedError(f"输出目录已存在，已跳过：{output_dir}")
-        if policy == "overwrite":
-            shutil.rmtree(output_dir)
-        else:
-            base = output_dir
-            index = 2
-            while output_dir.exists():
-                output_dir = base.with_name(f"{base.name}_{index}")
-                index += 1
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / ".pdf2pic-source").write_text(str(source.resolve()), encoding="utf-8")
-    return output_dir
+    final = planned or unique_output_dir(root, source, media=media, policy=policy)
+    if final.parent != root:
+        raise ConversionError("输出位置在预览后已变化，请重新查看输出计划")
+    replacing = final.exists() and policy == "overwrite"
+    if policy == "skip" and final.exists():
+        raise SkippedError(final)
+
+    staging = Path(tempfile.mkdtemp(prefix=".pdf2pic-", dir=root))
+    backup = staging.with_name(f"{staging.name}.bak")
+    try:
+        yield staging, final
+        signature = _output_signature(staging)
+        with (staging / ".pdf2pic-source").open("x", encoding="utf-8") as marker:
+            marker.write(f"{source.resolve()}\n{signature}")
+        # Office export and page rendering can both outlive the approved plan.
+        if check_output and check_output() != final:
+            raise ConversionError("输出位置在预览后已变化，请重新查看输出计划")
+        if replacing:
+            if not _owns_output(final, source, unchanged=True):
+                raise ConversionError(f"原输出目录在处理期间已变化，已中止覆盖，请重试：{final}")
+            final.rename(backup)
+        elif os.path.lexists(final):
+            raise ConversionError(f"输出目录已被占用，请重试：{final}")
+        try:
+            staging.rename(final)
+        except OSError:
+            if replacing:
+                try:
+                    backup.rename(final)
+                except OSError as exc:
+                    raise ConversionError(f"无法还原原输出目录，旧结果已保存在：{backup}") from exc
+            raise
+        if replacing:
+            shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def find_libreoffice(explicit_path: Path | None = None) -> Path | None:
@@ -415,10 +551,18 @@ def _office_to_pdf(source: Path, target: Path) -> None:
     pythoncom.CoInitialize()
     app = None
     document = None
+    powerpoint = source.suffix.lower() in {".ppt", ".pptx"}
     try:
-        if source.suffix.lower() in {".ppt", ".pptx"}:
+        if powerpoint:
             app = win32com.client.DispatchEx("PowerPoint.Application")
-            document = app.Presentations.Open(str(source.resolve()), ReadOnly=True, Untitled=False, WithWindow=False)
+            # PowerPoint may reuse an interactive instance. Work on a copy and
+            # restore the previous macro setting immediately after opening.
+            security = app.AutomationSecurity
+            try:
+                app.AutomationSecurity = 3
+                document = app.Presentations.Open(str(source.resolve()), ReadOnly=True, Untitled=True, WithWindow=False)
+            finally:
+                app.AutomationSecurity = security
             document.SaveAs(str(target.resolve()), 32)
         else:
             app = win32com.client.DispatchEx("Word.Application")
@@ -432,12 +576,16 @@ def _office_to_pdf(source: Path, target: Path) -> None:
     finally:
         if document is not None:
             try:
-                document.Close(False)
+                if powerpoint:
+                    document.Close()
+                else:
+                    document.Close(False)
             except Exception:
                 pass
         if app is not None:
             try:
-                app.Quit()
+                if not powerpoint or (app.Presentations.Count == 0 and app.Windows.Count == 0):
+                    app.Quit()
             except Exception:
                 pass
         pythoncom.CoUninitialize()
@@ -512,32 +660,58 @@ def _open_pdf(pdf_path: Path):
 
 
 def _desired_size(width_points: float, height_points: float, options: RenderOptions) -> tuple[int, int, float]:
-    if width_points <= 0 or height_points <= 0:
+    if not all(math.isfinite(side) and side > 0 for side in (width_points, height_points)):
         raise ConversionError("PDF 页面尺寸无效")
     if options.sizing_mode == "dpi":
         scale = options.dpi / 72.0
-        return max(1, round(width_points * scale)), max(1, round(height_points * scale)), scale
-    if options.sizing_mode == "width":
+    elif options.sizing_mode == "width":
         scale = options.target_pixels / width_points
-        return options.target_pixels, max(1, round(height_points * scale)), scale
-    scale = options.target_pixels / height_points
-    return max(1, round(width_points * scale)), options.target_pixels, scale
+    else:
+        scale = options.target_pixels / height_points
+
+    width, height = width_points * scale, height_points * scale
+    desired_width, desired_height = max(1, round(width)), max(1, round(height))
+    if options.tiled:
+        from .tiles import MAX_TILED_EDGE, MAX_TILED_PIXELS
+
+        edge_limit, pixel_limit = MAX_TILED_EDGE, MAX_TILED_PIXELS
+        bitmap_width, bitmap_height = desired_width, desired_height
+    else:
+        # PDFium rounds the initial bitmap up, before Pillow adjusts it.
+        edge_limit, pixel_limit = MAX_PAGE_EDGE, MAX_PAGE_PIXELS
+        bitmap_width, bitmap_height = math.ceil(width), math.ceil(height)
+    if max(bitmap_width, bitmap_height) > edge_limit or bitmap_width * bitmap_height > pixel_limit:
+        raise ConversionError(
+            f"单页尺寸过大（{width:.0f} × {height:.0f} 像素）。请降低 DPI 或目标尺寸，"
+            f"单边最多 {edge_limit:,} 像素，单页最多 {pixel_limit:,} 像素。"
+        )
+    if (bitmap_width, bitmap_height) != (desired_width, desired_height):
+        # Stay just below the tighter pixel boundary to avoid a full-page
+        # resample for a one-pixel rounding difference. Very narrow pages may
+        # have no common scale that hits both targets.
+        fitted = math.nextafter(min(desired_width / width_points, desired_height / height_points), 0.0)
+        if math.ceil(width_points * fitted) == desired_width and math.ceil(height_points * fitted) == desired_height:
+            scale = fitted
+    return desired_width, desired_height, scale
 
 
-def inspect_pdf(pdf_path: Path, options: RenderOptions) -> PdfInspection:
+def inspect_pdf(
+    pdf_path: Path,
+    options: RenderOptions,
+    cancel_event: threading.Event | None = None,
+) -> PdfInspection:
+    _check_cancelled(cancel_event)
     document = _open_pdf(pdf_path)
     try:
         page_count = len(document)
         selected = options.page_selection.resolve(page_count)
         estimated_pixels = 0
         for page_index in selected:
-            page = document[page_index]
-            try:
-                width, height = page.get_size()
-                desired_width, desired_height, _ = _desired_size(width, height, options)
-                estimated_pixels += desired_width * desired_height
-            finally:
-                page.close()
+            _check_cancelled(cancel_event)
+            width, height = document.get_page_size(page_index)
+            desired_width, desired_height, _ = _desired_size(width, height, options)
+            estimated_pixels += desired_width * desired_height
+        _check_cancelled(cancel_event)
         bytes_per_pixel = 0.45 if options.output_format == "jpeg" else 1.5
         return PdfInspection(
             page_count=page_count,
@@ -556,71 +730,74 @@ def render_pdf(
     options: RenderOptions,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    resume: bool = False,
+    backend: str = "pdfium",
+    check_output: OutputCheck | None = None,
 ) -> ConversionResult:
     from PIL import Image
+    from .recovery import page_checkpoints
 
+    _check_cancelled(cancel_event)
     document = _open_pdf(pdf_path)
-    output_dir: Path | None = None
-    created_files: list[Path] = []
     try:
         source_page_count = len(document)
         selected_pages = options.page_selection.resolve(source_page_count)
-        output_dir = _prepare_output_dir(output_root, source, options.conflict_policy)
         extension = "jpg" if options.output_format == "jpeg" else "png"
-        number_width = max(4, len(str(source_page_count)))
-        page_name_stem = sanitize_windows_component(
-            source.stem,
-            max_length=80,
-        )
+        metadata = {"dpi": (options.dpi, options.dpi)} if options.sizing_mode == "dpi" else {}
 
-        for selected_index, page_index in enumerate(selected_pages, 1):
-            if cancel_event and cancel_event.is_set():
-                raise CancelledError("任务已取消")
-            page = document[page_index]
-            bitmap = None
-            image = None
-            try:
-                page_width, page_height = page.get_size()
-                desired_width, desired_height, scale = _desired_size(page_width, page_height, options)
-                bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
-                image = bitmap.to_pil()
-                if image.size != (desired_width, desired_height):
-                    resized = image.resize((desired_width, desired_height), Image.Resampling.LANCZOS)
-                    image.close()
-                    image = resized
-                if image.mode != "RGB":
-                    converted = image.convert("RGB")
-                    image.close()
-                    image = converted
-                output = output_dir / f"{page_name_stem}_page_{page_index + 1:0{number_width}d}.{extension}"
-                if extension == "jpg":
-                    image.save(output, format="JPEG", quality=options.jpeg_quality, optimize=True)
+        with (
+            staged_output(output_root, source, options.conflict_policy, check_output=check_output) as (staging, output_dir),
+            page_checkpoints(resume, staging.parent, source, options, backend, source_page_count, cancel_event) as cache,
+        ):
+            for selected_index, page_index in enumerate(selected_pages, 1):
+                _check_cancelled(cancel_event)
+                output = staging / page_filename(source, page_index, source_page_count, options)
+                if cache and cache.reuse(page_index, output):
+                    if progress:
+                        progress(source.name, selected_index, len(selected_pages))
+                    continue
+                if options.tiled:
+                    from .tiles import render_tiled_png
+
+                    width, height, _ = _desired_size(*document.get_page_size(page_index), options)
+                    dpi = options.dpi if options.sizing_mode == "dpi" else None
+                    render_tiled_png(pdf_path, page_index, output, width, height, dpi, cancel_event)
                 else:
-                    image.save(output, format="PNG", compress_level=6)
-                created_files.append(output)
-            finally:
-                if image is not None:
-                    image.close()
-                if bitmap is not None:
-                    bitmap.close()
-                page.close()
-            if progress:
-                progress(source.name, selected_index, len(selected_pages))
-        return ConversionResult(source, output_dir, len(selected_pages), "pdfium", source_page_count)
-    except Exception:
-        for item in created_files:
-            try:
-                item.unlink()
-            except OSError:
-                pass
-        if output_dir is not None:
-            try:
-                marker = output_dir / ".pdf2pic-source"
-                marker.unlink(missing_ok=True)
-                output_dir.rmdir()
-            except OSError:
-                pass
-        raise
+                    page = document[page_index]
+                    bitmap = None
+                    image = None
+                    try:
+                        page_width, page_height = page.get_size()
+                        desired_width, desired_height, scale = _desired_size(page_width, page_height, options)
+                        bitmap = page.render(scale=scale, fill_color=(255, 255, 255, 255))
+                        _check_cancelled(cancel_event)
+                        image = bitmap.to_pil()
+                        if image.size != (desired_width, desired_height):
+                            resized = image.resize((desired_width, desired_height), Image.Resampling.LANCZOS)
+                            image.close()
+                            image = resized
+                        if image.mode != "RGB":
+                            converted = image.convert("RGB")
+                            image.close()
+                            image = converted
+                        if extension == "jpg":
+                            image.save(output, format="JPEG", quality=options.jpeg_quality, optimize=True, **metadata)
+                        else:
+                            image.save(output, format="PNG", compress_level=6, **metadata)
+                    finally:
+                        if image is not None:
+                            image.close()
+                        if bitmap is not None:
+                            bitmap.close()
+                        page.close()
+                if cache:
+                    cache.record(page_index, output)
+                if progress:
+                    progress(source.name, selected_index, len(selected_pages))
+            _check_cancelled(cancel_event)
+        return ConversionResult(source, output_dir, len(selected_pages), backend, source_page_count,
+                                cache.reused if cache else 0)
     finally:
         document.close()
 
@@ -633,7 +810,11 @@ def convert_document(
     libreoffice_path: Path | None = None,
     progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    resume: bool = False,
+    check_output: OutputCheck | None = None,
 ) -> ConversionResult:
+    _check_cancelled(cancel_event)
     source = source.resolve()
     if not source.is_file():
         raise ConversionError(f"文件不存在：{source}")
@@ -642,15 +823,16 @@ def convert_document(
     if source.name.startswith("~$"):
         raise ConversionError("已跳过 Office 临时文件")
     if source.suffix.lower() == ".pdf":
-        return render_pdf(source, source, output_root, options, progress, cancel_event)
+        return render_pdf(source, source, output_root, options, progress, cancel_event,
+                          resume=resume, check_output=check_output)
 
     with tempfile.TemporaryDirectory(prefix="pdf2pic-") as temp_dir:
         # A fixed short name keeps Office COM exports away from legacy path
         # limits.  The temporary directory is already unique per conversion.
         temp_pdf = Path(temp_dir) / "document.pdf"
         selected = convert_to_pdf(source, temp_pdf, backend, libreoffice_path)
-        result = render_pdf(temp_pdf, source, output_root, options, progress, cancel_event)
-        return ConversionResult(result.source, result.output_dir, result.page_count, selected, result.source_page_count)
+        return render_pdf(temp_pdf, source, output_root, options, progress, cancel_event,
+                          resume=resume, backend=selected, check_output=check_output)
 
 
 def classify_media(path: str) -> MediaType:
@@ -664,27 +846,61 @@ def classify_media(path: str) -> MediaType:
     return "other"
 
 
-def _slide_media_map(archive: zipfile.ZipFile) -> dict[str, set[int]]:
-    mapping: dict[str, set[int]] = {}
-    slide_rels = re.compile(r"^ppt/slides/_rels/slide(\d+)\.xml\.rels$")
-    for name in archive.namelist():
-        match = slide_rels.match(name.replace("\\", "/"))
-        if not match:
-            continue
-        slide_number = int(match.group(1))
+def _part_target(base: str, relationship: ElementTree.Element, parts: dict[str, zipfile.ZipInfo]) -> str:
+    if relationship.get("TargetMode") == "External":
+        return ""
+    target = relationship.get("Target", "").replace("\\", "/").split("#", 1)[0]
+    if not target:
+        return ""
+    path = posixpath.normpath(posixpath.join(base, target)).lstrip("/")
+    # Some producers keep percent escapes in the ZIP entry, others decode them.
+    return path if path in parts else unquote(path)
+
+
+def _slide_media_map(
+    archive: zipfile.ZipFile,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, set[int]]:
+    parts = {info.filename.replace("\\", "/"): info for info in archive.infolist()}
+
+    def read_xml(name: str) -> ElementTree.Element | None:
+        if name not in parts:
+            return None
         try:
-            root = ElementTree.fromstring(archive.read(name))
+            with archive.open(parts[name]) as stream:
+                return ElementTree.parse(stream).getroot()
         except ElementTree.ParseError:
+            return None
+
+    # Slide part names survive reordering and deletion. Only the presentation
+    # list gives the displayed order, and missing links still occupy a position.
+    presentation = read_xml("ppt/presentation.xml")
+    relationships = read_xml("ppt/_rels/presentation.xml.rels")
+    slides: list[tuple[int, str]] = []
+    if presentation is not None and relationships is not None:
+        targets = {rel.get("Id"): _part_target("ppt", rel, parts) for rel in relationships}
+        for index, slide in enumerate(presentation.findall("{*}sldIdLst/{*}sldId"), 1):
+            rid = next((value for key, value in slide.items() if key.endswith("}id")), "")
+            if target := targets.get(rid):
+                slides.append((index, target))
+    else:
+        # Older/minimal packages can contain only slide relationship files.
+        for name in parts:
+            match = re.fullmatch(r"ppt/slides/_rels/slide(\d+)\.xml\.rels", name)
+            if match:
+                slides.append((int(match[1]), f"ppt/slides/slide{match[1]}.xml"))
+
+    mapping: dict[str, set[int]] = {}
+    for number, slide_path in slides:
+        _check_cancelled(cancel_event)
+        base, filename = posixpath.split(slide_path)
+        root = read_xml(posixpath.join(base, "_rels", filename + ".rels"))
+        if root is None:
             continue
         for relationship in root:
-            if relationship.attrib.get("TargetMode") == "External":
-                continue
-            target = relationship.attrib.get("Target", "")
-            if not target:
-                continue
-            resolved = posixpath.normpath(posixpath.join("ppt/slides", target))
+            resolved = _part_target(base, relationship, parts)
             if resolved.startswith("ppt/media/"):
-                mapping.setdefault(resolved, set()).add(slide_number)
+                mapping.setdefault(resolved, set()).add(number)
     return mapping
 
 
@@ -698,6 +914,9 @@ def _image_size(path: Path) -> tuple[int | None, int | None]:
             return image.width, image.height
     except Exception:
         return None, None
+
+
+MEDIA_LABELS = {"image": "图片", "audio": "音频", "video": "视频", "other": "其他"}
 
 
 def _write_media_manifest(path: Path, records: list[MediaRecord]) -> None:
@@ -714,7 +933,6 @@ def _write_media_manifest(path: Path, records: list[MediaRecord]) -> None:
         "SHA256",
         "重复组",
     ]
-    type_labels = {"image": "图片", "audio": "音频", "video": "视频", "other": "其他"}
     with path.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
@@ -724,7 +942,7 @@ def _write_media_manifest(path: Path, records: list[MediaRecord]) -> None:
                     "源PPTX": record.source_pptx,
                     "包内路径": record.package_path,
                     "提取路径": record.extracted_path,
-                    "媒体类型": type_labels[record.media_type],
+                    "媒体类型": MEDIA_LABELS[record.media_type],
                     "扩展名": record.extension,
                     "文件大小": record.byte_size,
                     "图片宽度": record.width or "",
@@ -736,109 +954,128 @@ def _write_media_manifest(path: Path, records: list[MediaRecord]) -> None:
             )
 
 
+_MediaEntry = tuple[zipfile.ZipInfo, str, MediaType, Path]
+
+
+@contextmanager
+def _media_archive(
+    source: Path,
+    media_filter: MediaFilter,
+    cancel_event: threading.Event | None,
+) -> Iterator[tuple[zipfile.ZipFile, list[_MediaEntry]]]:
+    _check_cancelled(cancel_event)
+    if source.suffix.lower() != ".pptx" or not source.is_file():
+        raise ConversionError("媒体提取仅支持有效的 .pptx 文件")
+    if not any((media_filter.images, media_filter.audio, media_filter.video, media_filter.other)):
+        raise ConversionError("请至少选择一种媒体类型")
+    try:
+        with zipfile.ZipFile(source) as archive:
+            selected = []
+            for info in archive.infolist():
+                _check_cancelled(cancel_event)
+                package_path = info.filename.replace("\\", "/")
+                if package_path.endswith("/") or not package_path.startswith("ppt/media/"):
+                    continue
+                media_type = classify_media(package_path)
+                if media_filter.allows(media_type):
+                    relative = Path(MEDIA_LABELS[media_type]) / sanitize_windows_filename(package_path)
+                    selected.append((info, package_path, media_type, relative))
+            if not selected:
+                raise ConversionError("PPTX 中没有找到符合条件的媒体文件")
+            yield archive, selected
+    except zipfile.BadZipFile as exc:
+        raise ConversionError("PPTX 文件已损坏或不是有效的 Office 文档") from exc
+
+
+def inspect_media(
+    source: Path, media_filter: MediaFilter, cancel_event: threading.Event | None = None,
+) -> tuple[int, int, str]:
+    """Count selected entries without unpacking media or writing to disk."""
+    with _media_archive(source.resolve(), media_filter, cancel_event) as (_, selected):
+        return len(selected), sum(info.file_size for info, *_ in selected), str(selected[0][3])
+
+
+def _extract_media_files(
+    archive: zipfile.ZipFile,
+    source: Path,
+    staging: Path,
+    selected: list[_MediaEntry],
+    progress: ProgressCallback | None,
+    cancel_event: threading.Event | None,
+) -> list[MediaRecord]:
+    slide_mapping = _slide_media_map(archive, cancel_event)
+    records: list[MediaRecord] = []
+    for info, package_path, media_type, relative in selected:
+        _check_cancelled(cancel_event)
+        destination = staging / relative
+        destination.parent.mkdir(exist_ok=True)
+        stem, suffix = destination.stem, destination.suffix
+        duplicate_index = 2
+        while destination.exists():
+            destination = destination.with_name(f"{stem}_{duplicate_index}{suffix}")
+            duplicate_index += 1
+
+        digest = hashlib.sha256()
+        with archive.open(info) as source_stream, destination.open("xb") as target_stream:
+            while chunk := source_stream.read(1024 * 1024):
+                _check_cancelled(cancel_event)
+                target_stream.write(chunk)
+                digest.update(chunk)
+        width, height = _image_size(destination)
+        records.append(
+            MediaRecord(
+                source_pptx=source.name,
+                package_path=package_path,
+                extracted_path=str(destination.relative_to(staging)),
+                media_type=media_type,
+                extension=destination.suffix.lower(),
+                byte_size=destination.stat().st_size,
+                width=width,
+                height=height,
+                slide_numbers=tuple(sorted(slide_mapping.get(package_path, set()))),
+                sha256=digest.hexdigest(),
+            )
+        )
+        if progress:
+            progress(source.name, len(records), len(selected))
+    return records
+
+
 def extract_pptx_media(
     source: Path,
     output_root: Path | None = None,
     media_filter: MediaFilter | None = None,
     overwrite: bool = False,
     images_only: bool | None = None,
+    progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    contact_sheet: bool = False,
+    check_output: OutputCheck | None = None,
 ) -> MediaExtractionResult:
     source = source.resolve()
-    if source.suffix.lower() != ".pptx" or not source.is_file():
-        raise ConversionError("媒体提取仅支持有效的 .pptx 文件")
     if images_only is not None:
         media_filter = MediaFilter(images=True, audio=not images_only, video=not images_only, other=False)
-    media_filter = media_filter or MediaFilter()
-    if not any((media_filter.images, media_filter.audio, media_filter.video, media_filter.other)):
-        raise ConversionError("请至少选择一种媒体类型")
+    root = output_root if output_root is not None else source.parent
+    policy: OutputConflictPolicy = "overwrite" if overwrite else "new"
+    with (
+        _media_archive(source, media_filter or MediaFilter(), cancel_event) as (archive, selected),
+        staged_output(root, source, policy, media=True, check_output=check_output) as (staging, final),
+    ):
+        records = _extract_media_files(archive, source, staging, selected, progress, cancel_event)
 
-    root = validate_output_location(output_root if output_root else source.parent)
-    media_stem = sanitize_windows_component(
-        source.stem,
-        max_length=_output_component_limit(root, reserve=64),
-    )
-    output_dir = root / f"{media_stem}_原始媒体"
-    if output_dir.exists():
-        if overwrite:
-            shutil.rmtree(output_dir)
-        else:
-            base = output_dir
-            index = 2
-            while output_dir.exists():
-                output_dir = base.with_name(f"{base.name}_{index}")
-                index += 1
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    folder_names = {"image": "图片", "audio": "音频", "video": "视频", "other": "其他"}
-    records: list[MediaRecord] = []
-    try:
-        with zipfile.ZipFile(source) as archive:
-            slide_mapping = _slide_media_map(archive)
-            for info in archive.infolist():
-                package_path = info.filename.replace("\\", "/")
-                if info.is_dir() or not package_path.startswith("ppt/media/"):
-                    continue
-                media_type = classify_media(package_path)
-                if not media_filter.allows(media_type):
-                    continue
-                safe_name = sanitize_windows_filename(
-                    PurePosixPath(package_path).name,
-                    max_length=120,
-                )
-                if not safe_name or safe_name in {".", ".."}:
-                    continue
-                type_dir = output_dir / folder_names[media_type]
-                type_dir.mkdir(parents=True, exist_ok=True)
-                destination = type_dir / safe_name
-                if destination.exists():
-                    stem, suffix = destination.stem, destination.suffix
-                    duplicate_index = 2
-                    while destination.exists():
-                        destination = type_dir / f"{stem}_{duplicate_index}{suffix}"
-                        duplicate_index += 1
-
-                digest = hashlib.sha256()
-                with archive.open(info) as source_stream, destination.open("wb") as target_stream:
-                    while chunk := source_stream.read(1024 * 1024):
-                        target_stream.write(chunk)
-                        digest.update(chunk)
-                width, height = _image_size(destination)
-                records.append(
-                    MediaRecord(
-                        source_pptx=source.name,
-                        package_path=package_path,
-                        extracted_path=str(destination.relative_to(output_dir)),
-                        media_type=media_type,
-                        extension=destination.suffix.lower(),
-                        byte_size=destination.stat().st_size,
-                        width=width,
-                        height=height,
-                        slide_numbers=tuple(sorted(slide_mapping.get(package_path, set()))),
-                        sha256=digest.hexdigest(),
-                    )
-                )
-    except zipfile.BadZipFile as exc:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        raise ConversionError("PPTX 文件已损坏或不是有效的 Office 文档") from exc
-    except Exception:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        raise
-
-    if not records:
-        shutil.rmtree(output_dir, ignore_errors=True)
-        raise ConversionError("PPTX 中没有找到符合条件的媒体文件")
-
-    groups: dict[str, list[MediaRecord]] = {}
-    for record in records:
-        groups.setdefault(record.sha256, []).append(record)
-    duplicate_number = 1
-    for same_hash in groups.values():
-        if len(same_hash) > 1:
-            group_name = f"DUP-{duplicate_number:03d}"
+        _check_cancelled(cancel_event)
+        groups: dict[str, list[MediaRecord]] = {}
+        for record in records:
+            groups.setdefault(record.sha256, []).append(record)
+        duplicates = (group for group in groups.values() if len(group) > 1)
+        for index, same_hash in enumerate(duplicates, 1):
             for record in same_hash:
-                record.duplicate_group = group_name
-            duplicate_number += 1
+                record.duplicate_group = f"DUP-{index:03d}"
 
-    manifest_path = output_dir / "媒体清单.csv"
-    _write_media_manifest(manifest_path, records)
-    return MediaExtractionResult(output_dir, len(records), tuple(records), manifest_path)
+        _write_media_manifest(staging / "媒体清单.csv", records)
+        if contact_sheet:
+            from .contact_sheet import write_contact_sheet
+
+            write_contact_sheet(staging, records, cancel_event)
+        _check_cancelled(cancel_event)
+    return MediaExtractionResult(final, len(records), tuple(records), final / "媒体清单.csv")

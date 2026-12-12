@@ -1,5 +1,19 @@
 # PDF2Pic 开源发布路线图
 
+## v0.2.0
+
+本版完成了[改版评审](docs/改版评审.md)中的五项功能。具体用法见[简明使用说明](docs/简明使用说明.md)，版本变化见[更新说明](docs/releases/v0.2.0.md)。
+
+- [x] 输出计划、同名目录预分配、四种原页码命名方式和写入前复核。
+- [x] 保存、应用、替换和删除图片方案，隔离客户路径、页码和覆盖选项。
+- [x] 可选断点续跑，校验源文件、设置和页面缓存，支持清除记录。
+- [x] PPTX 离线素材索引，保留原文件及 CSV 清单。
+- [x] 超大 PNG 分块渲染，独立进程、接缝对比、内存及取消测试。
+
+后续兼容性测试应覆盖无 Python 的 Windows 环境下的拖放、缩放、子进程启动及异常恢复，并用真实大幅扫描件和含透明图层的复杂 PDF 补充性能测试。
+
+## 首版计划与记录
+
 目标版本：`v0.1.0`
 
 发布形式：GitHub 源码 + Windows x64 免安装 ZIP
@@ -10,7 +24,7 @@
 
 - [x] 修复无效 `.git` 目录并初始化正式仓库。
 - [x] 忽略 `build/`、`dist/`、`release/`、缓存、日志和虚拟环境。
-- [x] 建立 `AppMetadata.version` 唯一版本来源，当前为 `0.1.0`。
+- [x] 建立 `AppMetadata.version` 唯一版本来源，首版为 `0.1.0`。
 - [x] 添加 MIT `LICENSE` 和 `THIRD_PARTY_NOTICES.md`。
 - [x] 发布目录保留 PDFium、pypdfium2、Python、Pillow、pywin32、TkDND、PyInstaller 许可材料。
 - [x] 构建脚本锁定 Windows x64 Python 3.12。
@@ -89,9 +103,9 @@
 发布前仍需完成：
 
 - [x] 用户确认作者显示名称、作者 HTTPS URL 和 GitHub 个人主页。
-- [ ] 创建或确认 PDF2Pic GitHub 项目仓库 URL。
-- [ ] 补充正式界面截图。
-- [ ] 使用 Python 3.12 运行正式构建（当前开发机验证包由 Python 3.10 构建）。
+- [x] 确认 PDF2Pic GitHub 项目仓库 URL。
+- [x] 补充界面截图。
+- [x] 使用 Python 3.12 运行正式发布构建，预览包使用独立输出目录。
 - [ ] 在无 Python 的干净 Windows 10/11 环境启动并转换 PDF/PPTX。
 - [ ] 完成 SmartScreen、Windows Defender 和常见杀毒软件基础检查。
 - [ ] 按 `docs/发布检查清单.md` 完成人工签核。
